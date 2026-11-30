@@ -1,0 +1,157 @@
+# VPN vs ZTNA comparative lab.
+#
+# Networks model micro-segmentation. The key asymmetry:
+#   * corp_lan   — flat VPN trust zone: attacker + legacy app + (reachable) db.
+#   * ztna_edge  — only the PEP sits here, facing clients.
+#   * ztna_core  — PEP <-> PDP <-> IdP <-> protected app. Not shared with corp_lan.
+#   * db_tier    — ONLY the apps that need data touch the database here.
+# The protected app publishes NO host ports; its only inbound path is the PEP.
+
+name: vpn-vs-ztna-lab
+
+x-py: &py
+  build:
+    context: ./services
+    dockerfile: Dockerfile.python
+
+services:
+  # ---------- Database ("crown jewels") ----------
+  db:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set in .env}
+      MYSQL_DATABASE: company
+    command: --default-authentication-plugin=mysql_native_password
+    volumes:
+      - ./mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks: [db_tier, corp_lan]   # corp_lan presence is deliberate (VPN demo)
+    # Note: no `ports:` — the DB is NOT published to the host.
+
+  # ---------- Identity Provider ----------
+  idp:
+    <<: *py
+    command: gunicorn -w 2 -b 0.0.0.0:9000 idp.app:app
+    working_dir: /app
+    environment:
+      JWT_PRIVATE_KEY: /keys/jwt_private.pem
+      JWT_PUBLIC_KEY: /keys/jwt_public.pem
+      DATA_DIR: /app/data
+      AUDIT_LOG: /audit/idp.log
+      TOKEN_TTL_SECONDS: "120"
+    volumes:
+      - ./services:/app
+      - ./keys:/keys:ro
+      - ./services/_identity:/app/data:ro
+      - audit:/audit
+    networks: [ztna_core]
+
+  # ---------- Policy engine (OPA) ----------
+  opa:
+    image: openpolicyagent/opa:0.70.0
+    command: ["run", "--server", "--addr", "0.0.0.0:8181", "/policy"]
+    volumes:
+      - ./policy:/policy:ro
+    networks: [ztna_core]
+
+  # ---------- Policy Decision Point ----------
+  pdp:
+    <<: *py
+    command: gunicorn -w 2 -b 0.0.0.0:9100 pdp.app:app
+    working_dir: /app
+    environment:
+      JWT_PUBLIC_KEY: /keys/jwt_public.pem
+      OPA_URL: http://opa:8181/v1/data/ztna/authz/decision
+      AUDIT_LOG: /audit/pdp.log
+    volumes:
+      - ./services:/app
+      - ./keys:/keys:ro
+      - audit:/audit
+    networks: [ztna_core]
+    depends_on: [opa]
+
+  # ---------- Protected app (dark: no published ports) ----------
+  ztna-api:
+    <<: *py
+    command: gunicorn -w 2 -b 0.0.0.0:9200 ztna-api.app:app
+    working_dir: /app
+    environment:
+      DB_HOST: db
+      DB_USER: app_ro
+      DB_PASSWORD: ${APP_DB_PASSWORD:?set in .env}
+      DB_NAME: company
+      AUDIT_LOG: /audit/app.log
+    volumes:
+      - ./services:/app
+      - audit:/audit
+    networks: [ztna_core, db_tier]
+    depends_on: [db]
+
+  # ---------- Policy Enforcement Point (identity-aware proxy) ----------
+  pep:
+    image: nginx:1.27-alpine
+    ports:
+      - "8443:8443"       # the ONLY entry point exposed to the host
+    volumes:
+      - ./pep/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./pki/server.crt:/etc/nginx/tls/server.crt:ro
+      - ./pki/server.key:/etc/nginx/tls/server.key:ro
+      - ./pki/device-ca.crt:/etc/nginx/tls/device-ca.crt:ro
+    networks: [ztna_edge, ztna_core]
+    depends_on: [pdp, ztna-api]
+
+  # ---------- Legacy app on the flat VPN LAN ----------
+  legacy-api:
+    <<: *py
+    command: gunicorn -w 2 -b 0.0.0.0:5000 legacy-api.app:app
+    working_dir: /app
+    environment:
+      DB_HOST: db
+      DB_USER: app_ro
+      DB_PASSWORD: ${APP_DB_PASSWORD:?set in .env}
+      DB_NAME: company
+      AUDIT_LOG: /audit/legacy.log
+    volumes:
+      - ./services:/app
+      - audit:/audit
+    networks: [corp_lan, db_tier]
+    depends_on: [db]
+
+  # ---------- SOC dashboard ----------
+  dashboard:
+    <<: *py
+    command: gunicorn -w 2 -b 0.0.0.0:8080 dashboard.app:app
+    working_dir: /app
+    environment:
+      AUDIT_DIR: /audit
+    volumes:
+      - ./services:/app
+      - audit:/audit
+    networks: [ztna_edge]
+    ports:
+      - "8080:8080"
+
+  # ---------- Attacker / device-agent toolbox ----------
+  attacker:
+    build:
+      context: .
+      dockerfile: attacker/Dockerfile
+    environment:
+      LAN_SUBNET: 10.10.0.0/24
+      ALICE_TOTP: ${ALICE_TOTP:-}
+      BOB_TOTP: ${BOB_TOTP:-}
+    volumes:
+      - ./pki/device.crt:/certs/device.crt:ro
+      - ./pki/device.key:/certs/device.key:ro
+      - ./pki/server-ca.crt:/certs/server-ca.crt:ro
+      - ./results:/results
+    networks: [corp_lan, ztna_edge]  # can reach the LAN and the PEP, nothing else
+    depends_on: [legacy-api, pep]
+
+networks:
+  corp_lan:  { ipam: { config: [{ subnet: 10.10.0.0/24 }] } }
+  ztna_edge: {}
+  ztna_core: {}
+  db_tier:   {}
+
+volumes:
+  audit: {}

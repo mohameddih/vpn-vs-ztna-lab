@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ZTNA Lab — Decision Monitor</title>
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body { font: 15px/1.5 system-ui, sans-serif; margin: 0; background: #0f1419; color: #e6e6e6; }
+    header { padding: 20px 24px; border-bottom: 1px solid #263040; }
+    h1 { font-size: 1.25rem; margin: 0; }
+    .sub { color: #8aa; font-size: .85rem; margin-top: 4px; }
+    main { padding: 24px; max-width: 1100px; margin: 0 auto; }
+    .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 24px; }
+    .tile { background: #161c26; border: 1px solid #263040; border-radius: 10px; padding: 16px; }
+    .tile .n { font-size: 1.8rem; font-weight: 600; }
+    .tile.allow .n { color: #4ade80; }
+    .tile.deny .n { color: #f87171; }
+    .tile .l { color: #8aa; font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; }
+    h2 { font-size: .95rem; margin: 20px 0 8px; color: #cbd5e1; }
+    table { width: 100%; border-collapse: collapse; background: #161c26; border-radius: 10px; overflow: hidden; }
+    th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid #222b38; font-size: .85rem; }
+    th { color: #8aa; font-weight: 600; }
+    .ok { color: #4ade80; } .no { color: #f87171; }
+    .empty { color: #667; padding: 12px; }
+    code { background: #0b0e13; padding: 1px 5px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Zero Trust Decision Monitor</h1>
+    <div class="sub">Live view of PDP allow/deny decisions, token issuance and blocked direct access. Auto-refreshes every 3s.</div>
+  </header>
+  <main>
+    <div class="tiles">
+      <div class="tile allow"><div class="n" id="t-allow">0</div><div class="l">Allowed</div></div>
+      <div class="tile deny"><div class="n" id="t-deny">0</div><div class="l">Denied</div></div>
+      <div class="tile"><div class="n" id="t-tokens">0</div><div class="l">Tokens issued</div></div>
+      <div class="tile"><div class="n" id="t-direct">0</div><div class="l">Direct-access blocks</div></div>
+    </div>
+
+    <h2>PDP decisions</h2>
+    <table><thead><tr><th>Time</th><th>User</th><th>App</th><th>Method</th><th>Path</th><th>Result</th><th>Reason</th></tr></thead>
+      <tbody id="decisions"><tr><td class="empty" colspan="7">No decisions yet — run the attack scripts.</td></tr></tbody>
+    </table>
+
+    <h2>Blocked direct access to the dark app</h2>
+    <table><thead><tr><th>Time</th><th>Path</th><th>Note</th></tr></thead>
+      <tbody id="direct"><tr><td class="empty" colspan="3">None.</td></tr></tbody>
+    </table>
+
+    <h2>Legacy (flat VPN) reads — no per-request authorization</h2>
+    <table><thead><tr><th>Time</th><th>Source</th><th>Rows</th></tr></thead>
+      <tbody id="legacy"><tr><td class="empty" colspan="3">None.</td></tr></tbody>
+    </table>
+  </main>
+
+  <script>
+    const esc = s => String(s ?? "").replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+    async function tick() {
+      try {
+        const r = await fetch("/api/events"); const d = await r.json();
+        document.getElementById("t-allow").textContent = d.totals.allow;
+        document.getElementById("t-deny").textContent = d.totals.deny;
+        document.getElementById("t-tokens").textContent = d.tokens.length;
+        document.getElementById("t-direct").textContent = d.direct_blocks.length;
+
+        const dec = d.decisions.slice().reverse();
+        document.getElementById("decisions").innerHTML = dec.length ? dec.map(e => `
+          <tr><td>${esc(e.ts)}</td><td>${esc(e.user)}</td><td>${esc(e.app)}</td>
+          <td>${esc(e.method)}</td><td><code>${esc(e.path)}</code></td>
+          <td class="${e.allow ? 'ok' : 'no'}">${e.allow ? 'ALLOW' : 'DENY'}</td>
+          <td>${esc(e.reason || '')}</td></tr>`).join("")
+          : '<tr><td class="empty" colspan="7">No decisions yet.</td></tr>';
+
+        const db = d.direct_blocks.slice().reverse();
+        document.getElementById("direct").innerHTML = db.length ? db.map(e => `
+          <tr><td>${esc(e.ts)}</td><td><code>${esc(e.path)}</code></td><td>blocked: no verified identity</td></tr>`).join("")
+          : '<tr><td class="empty" colspan="3">None.</td></tr>';
+
+        const lg = d.legacy.slice().reverse();
+        document.getElementById("legacy").innerHTML = lg.length ? lg.map(e => `
+          <tr><td>${esc(e.ts)}</td><td>${esc(e.src)}</td><td>${esc(e.rows)}</td></tr>`).join("")
+          : '<tr><td class="empty" colspan="3">None.</td></tr>';
+      } catch (e) { /* keep last view on transient errors */ }
+    }
+    tick(); setInterval(tick, 3000);
+  </script>
+</body>
+</html>

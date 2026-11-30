@@ -1,0 +1,22 @@
+# Secrets and generated crypto — never commit these.
+.env
+keys/
+pki/
+services/_identity/
+# WireGuard configs and any key material.
+wireguard-config/
+*.key
+*.pem
+privatekey-*
+presharedkey-*
+*.conf
+!pep/nginx.conf
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+# Test/scratch audit output
+results/_test_audit/
+results/_demo_audit/

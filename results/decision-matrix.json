@@ -1,0 +1,58 @@
+[
+  {
+    "scenario": "Healthy engineer, managed device",
+    "expected": "ALLOW",
+    "http": 200,
+    "result": "ALLOW",
+    "reason": null,
+    "pass": true
+  },
+  {
+    "scenario": "No token, forged identity headers",
+    "expected": "DENY",
+    "http": 403,
+    "result": "DENY",
+    "reason": "missing bearer token",
+    "pass": true
+  },
+  {
+    "scenario": "Valid token but not device-bound",
+    "expected": "DENY",
+    "http": 403,
+    "result": "DENY",
+    "reason": "MFA not satisfied; role \"none\" not permitted on \"crown-jewels-api\"; token invalid or expired; token not bound to the presenting device",
+    "pass": true
+  },
+  {
+    "scenario": "Stolen token replayed from another enrolled device",
+    "expected": "DENY",
+    "http": 403,
+    "result": "DENY",
+    "reason": "MFA not satisfied; role \"none\" not permitted on \"crown-jewels-api\"; token invalid or expired; token not bound to the presenting device",
+    "pass": true
+  },
+  {
+    "scenario": "Valid token, low posture + unmanaged",
+    "expected": "DENY",
+    "http": 403,
+    "result": "DENY",
+    "reason": "device is not managed/enrolled; device posture below threshold (20 < 70); high-sensitivity resource requires disk encryption and current patches",
+    "pass": true
+  },
+  {
+    "scenario": "Unmanaged device cannot even get a token",
+    "expected": "DENY",
+    "http": 403,
+    "result": "DENY",
+    "reason": null,
+    "pass": true
+  },
+  {
+    "scenario": "Wrong password: no token issued",
+    "expected": "DENY",
+    "http": 401,
+    "result": "DENY",
+    "reason": null,
+    "pass": true
+  }
+]

@@ -1,0 +1,52 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OPA
+        run: |
+          curl -sSL -o opa https://openpolicyagent.org/downloads/v0.70.0/opa_linux_amd64_static
+          chmod +x opa && sudo mv opa /usr/local/bin/opa
+      - name: opa fmt check
+        run: opa fmt --list policy/ | (! grep .) || (echo "run 'opa fmt -w policy/'"; exit 1)
+      - name: opa test
+        run: opa test policy/ -v
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps + OPA
+        run: |
+          pip install -r requirements.txt
+          curl -sSL -o opa https://openpolicyagent.org/downloads/v0.70.0/opa_linux_amd64_static
+          chmod +x opa && sudo mv opa /usr/local/bin/opa
+      - name: Generate lab keys, certs, identity
+        run: |
+          bash scripts/gen_keys.sh keys
+          bash scripts/gen_certs.sh pki
+          python3 scripts/seed_identity.py services/_identity
+      - name: Integration tests
+        run: |
+          # the test harness invokes /usr/local/bin/opa; symlink the path it expects
+          sudo ln -sf /usr/local/bin/opa /tmp/opa
+          PYTHONPATH=services pytest -q
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
