@@ -1,8 +1,10 @@
 # Perimeter VPN vs. Zero Trust Network Access — a hands-on comparison lab
 
-A containerized lab that puts the **"castle-and-moat" VPN model** and the
-**Zero Trust Network Access (ZTNA)** model side by side, then attacks both, so
-the difference is something you can run and measure rather than just read about.
+A containerized lab that puts the **"castle-and-moat" VPN model** (a real
+**WireGuard** VPN into a flat company LAN) and the **Zero Trust Network Access
+(ZTNA)** model side by side, then attacks both, so the difference is something
+you can run and measure rather than just read about. Optionally, the dashboard is
+published through a **Cloudflare Tunnel** behind **Cloudflare Access**.
 
 The Zero Trust side is built around the roles described in
 [NIST SP 800-207](https://csrc.nist.gov/pubs/sp/800/207/final): a **Policy
@@ -33,38 +35,34 @@ are re-checked on every request.
 | Device-bound tokens | Access tokens carry a `cnf` thumbprint (RFC 8705) of the device **mTLS** client cert; the PEP derives it from the verified handshake, so a stolen token fails from any other device |
 | Continuous verification | The PDP re-evaluates identity **and** posture on **every** request, not once per session |
 | Least privilege | Role-based access matrix; DB access uses a **read-only** MySQL account, never root |
-| Micro-segmentation | Four Docker networks; the attacker's LAN has no route to the DB tier or the protected app |
+| Micro-segmentation | Four Docker networks; neither the internet nor the VPN has a route to the protected app or the DB tier |
+| No inbound exposure (optional) | **Cloudflare Tunnel** publishes the dashboard with an outbound-only connector, behind a **Cloudflare Access** login |
 | Auditability | Every decision is logged; the dashboard renders the **real** decision stream |
 
-The legacy side is the control group: one login, then flat network trust, no
-per-request authorization, and a database reachable from the whole LAN.
+The legacy side is the control group: a **WireGuard** VPN checks the client once,
+when the tunnel comes up. After that the whole LAN is reachable, the app does no
+per-request authorization, and the database port is open to anyone on the LAN.
 
 ---
 
 ## Architecture
 
 ```
-                 ┌─────────────────────────── ZERO TRUST PATH ───────────────────────────┐
-   device agent  │                                                                        │
-  (mTLS + token) │   ztna_edge          ztna_core                         db_tier         │
-        │        │  ┌─────────┐   auth_request  ┌─────────┐   policy   ┌─────────┐         │
-        └────────┼─▶│  PEP    │────────────────▶│  PDP    │──────────▶ │  OPA    │         │
-      https/8443 │  │ (nginx) │◀───allow/deny────│ (Flask) │◀──decision─└─────────┘         │
-                 │  └────┬────┘                  └────┬────┘                                │
-                 │       │ forward only on allow      │ verifies JWT + device binding       │
-                 │       ▼                            │                                     │
-                 │  ┌─────────┐                  ┌────┴────┐        ┌──────────┐            │
-                 │  │ztna-api │◀─────────────────│  IdP    │        │  MySQL   │            │
-                 │  │ (dark)  │   least-priv DB  └─────────┘        │ app_ro   │            │
-                 │  └─────────┘────────────────────────────────────▶└──────────┘            │
-                 └────────────────────────────────────────────────────────────────────────┘
-
-   ┌───────────────────────── FLAT VPN PATH (control group) ─────────────────────────┐
-   │   corp_lan (10.10.0.0/24)                                                        │
-   │   ┌──────────┐    scan + unauth read     ┌────────────┐     open 3306            │
-   │   │ attacker │──────────────────────────▶│ legacy-api │────────▶ MySQL           │
-   │   └──────────┘                           └────────────┘                          │
-   └─────────────────────────────────────────────────────────────────────────────────┘
+                              ┌──────────────────── internet ────────────────────┐
+                              │  attacker / remote user        Cloudflare edge   │
+                              └──────┬──────────────────┬──────────────▲─────────┘
+                    WireGuard 51820  │                  │ https 8443   │ outbound only
+                                     ▼                  ▼              │
+  ┌──────── LEGACY: perimeter VPN ────────┐   ┌──────────── ZERO TRUST ─────────────────────┐
+  │ ┌───────────┐  corp_lan 10.10.0.0/24  │   │ ┌─────────┐ auth_request ┌─────┐   ┌─────┐  │
+  │ │ WireGuard │──┬──────────────┐       │   │ │  PEP    │─────────────▶│ PDP │──▶│ OPA │  │
+  │ │  gateway  │  ▼              ▼       │   │ │ (nginx, │◀─allow/deny──└─────┘   └─────┘  │
+  │ └───────────┘ legacy-api   MySQL:3306 │   │ │  mTLS)  │──login──▶ IdP (pwd+TOTP)        │
+  │   (no per-request checks) (open on    │   │ └────┬────┘                                 │
+  │                             the LAN)  │   │      ▼ forward only on allow                │
+  └───────────────────────────────────────┘   │ ztna-api (dark) ──read-only──▶ MySQL        │
+                                              └─────────────────────────────────────────────┘
+        dashboard (127.0.0.1:8080) ◀── cloudflared ── Cloudflare Access login   [optional]
 ```
 
 See [`docs/architecture.md`](docs/architecture.md) for the request walk-through
@@ -79,27 +77,40 @@ the control-by-control reasoning.
 git clone https://github.com/mohameddih/vpn-vs-ztna-lab.git
 cd vpn-vs-ztna-lab
 
-cp .env.example .env            # then edit the two passwords
+cp .env.example .env            # then edit the two passwords and add the TOTP secrets
 
 # Generate the lab crypto and identity (NOT committed — see .gitignore)
 bash scripts/gen_keys.sh keys
 bash scripts/gen_certs.sh pki
 python3 scripts/seed_identity.py services/_identity   # prints the TOTP secrets
 
-docker compose up -d --build
+docker compose up -d --build    # WireGuard generates its keys on first start
 ```
 
-- SOC dashboard: <http://localhost:8080>
+- SOC dashboard: <http://localhost:8080> (bound to localhost only)
 - The protected app is **not** published; reach it only through the PEP on 8443.
+- WireGuard listens on UDP 51820; the generated client config is in
+  `wireguard-config/peer_remote/` (git-ignored).
 
 Run the two attack phases and compare:
 
 ```bash
-docker compose exec attacker bash /app/attack_legacy.sh   # flat VPN: succeeds
+docker compose exec attacker bash /app/attack_legacy.sh   # through the WireGuard VPN: succeeds
 docker compose exec attacker bash /app/attack_ztna.sh     # ZTNA: blocked, then allowed for the healthy device
 ```
 
 Evidence is written to `results/` and every decision appears on the dashboard.
+
+### Optional: Cloudflare Tunnel + Access
+
+Publish the dashboard on your own domain behind a Cloudflare Access login, with
+no inbound port opened. Put your tunnel token in `.env`, then:
+
+```bash
+docker compose --profile cloudflare up -d cloudflared
+```
+
+Step-by-step setup and test checklist: [`docs/cloudflare.md`](docs/cloudflare.md).
 
 ## Quick start (no Docker)
 
@@ -119,7 +130,7 @@ python3 scripts/run_local_demo.py          # writes results/decision-matrix.json
 
 ```bash
 opa test policy/ -v                        # 11 policy unit tests
-pytest -q                                  # 9 end-to-end tests: IdP + PDP + OPA
+pytest -q                                  # 10 end-to-end tests: IdP + PDP + OPA
 ```
 
 Both run in CI on every push (`.github/workflows/ci.yml`).
@@ -146,6 +157,7 @@ Summary of the seven scenarios:
 ## Repository layout
 
 ```
+docker-compose.yml  all services, the 4 networks, WireGuard and the optional cloudflared
 policy/           OPA Rego policy + unit tests (the decision logic)
 services/
   common.py       JWT issue/verify, device binding, audit logging
@@ -154,17 +166,18 @@ services/
   ztna-api/       Protected "dark" app (least-privilege DB reads)
   legacy-api/     Flat-VPN app (intentionally trusting) — control group
   dashboard/      SOC view of the real decision stream
-pep/              nginx identity-aware proxy (mTLS + auth_request)
-attacker/         device agent + attack_legacy.sh / attack_ztna.sh
-mysql/            schema + least-privilege grants
+pep/              nginx identity-aware proxy (mTLS + auth_request + login route)
+attacker/         WireGuard client, device agent, attack_legacy.sh / attack_ztna.sh
+mysql/            schema + least-privilege account (init-users.sh)
 scripts/          cert/key generation, identity seed, local demo runner
 tests/            end-to-end integration test
-docs/             architecture + threat model
+docs/             architecture, threat model, Cloudflare setup
 ```
 
 ## Security notes
 
-- Secrets (`.env`), generated keys (`keys/`, `pki/`) and the identity store are
+- Secrets (`.env`, including the Cloudflare tunnel token), generated keys
+  (`keys/`, `pki/`, `wireguard-config/`) and the identity store are
   **git-ignored**; all private material stays out of version control by design.
 - The vulnerable `legacy-api` is for demonstration only. Do not expose it.
 

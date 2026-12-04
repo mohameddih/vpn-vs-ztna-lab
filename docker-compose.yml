@@ -1,11 +1,13 @@
 # VPN vs ZTNA comparative lab.
 #
-# Networks model micro-segmentation. The key asymmetry:
-#   * corp_lan   — flat VPN trust zone: attacker + legacy app + (reachable) db.
-#   * ztna_edge  — only the PEP sits here, facing clients.
-#   * ztna_core  — PEP <-> PDP <-> IdP <-> protected app. Not shared with corp_lan.
-#   * db_tier    — ONLY the apps that need data touch the database here.
-# The protected app publishes NO host ports; its only inbound path is the PEP.
+# Networks model the two worlds:
+#   * internet   — the outside: attacker/remote user, WireGuard endpoint, PEP,
+#                  dashboard, and (optionally) the Cloudflare connector.
+#   * corp_lan   — the company LAN behind the VPN. Flat trust: once a client is
+#                  through WireGuard it can reach everything here.
+#   * ztna_core  — PEP <-> PDP <-> IdP <-> OPA <-> protected app. No route from
+#                  the internet or the VPN; the only way in is through the PEP.
+#   * db_tier    — only the apps that need data reach the database here.
 
 name: vpn-vs-ztna-lab
 
@@ -13,25 +15,76 @@ x-py: &py
   build:
     context: ./services
     dockerfile: Dockerfile.python
+  working_dir: /app
 
 services:
-  # ---------- Database ("crown jewels") ----------
+  # =========================================================================
+  # Shared data
+  # =========================================================================
   db:
     image: mysql:8.0
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set in .env}
+      MYSQL_ROOT_HOST: localhost        # no remote root login
       MYSQL_DATABASE: company
-    command: --default-authentication-plugin=mysql_native_password
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?set in .env}
     volumes:
-      - ./mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
-    networks: [db_tier, corp_lan]   # corp_lan presence is deliberate (VPN demo)
-    # Note: no `ports:` — the DB is NOT published to the host.
+      - ./mysql/init.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./mysql/init-users.sh:/docker-entrypoint-initdb.d/02-users.sh:ro
+    networks:
+      db_tier: {}
+      corp_lan: { ipv4_address: 10.10.0.30 }   # on the flat LAN on purpose (VPN demo)
+    # No `ports:` — the database is never published to the host.
 
-  # ---------- Identity Provider ----------
+  # =========================================================================
+  # Legacy side: WireGuard VPN into a flat LAN
+  # =========================================================================
+  wireguard:
+    image: lscr.io/linuxserver/wireguard:latest
+    cap_add: [NET_ADMIN]
+    environment:
+      PUID: "1000"
+      PGID: "1000"
+      TZ: Africa/Casablanca
+      SERVERURL: wireguard          # peers reach the server by this name
+      SERVERPORT: "51820"
+      PEERS: remote                 # one named peer -> /config/peer_remote/
+      PEERDNS: auto
+      INTERNAL_SUBNET: 10.13.13.0   # tunnel addresses
+      ALLOWEDIPS: 10.10.0.0/24      # split tunnel: only the company LAN goes through the VPN
+    volumes:
+      - ./wireguard-config:/config  # keys are generated here on first start (git-ignored)
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+    ports:
+      - "51820:51820/udp"           # lets a real laptop join the VPN too
+    networks:
+      internet: {}
+      corp_lan: { ipv4_address: 10.10.0.2 }
+
+  legacy-api:
+    <<: *py
+    command: gunicorn -w 2 -b 0.0.0.0:5000 --chdir /app/legacy-api app:app
+    environment:
+      DB_HOST: db
+      DB_USER: app_ro
+      DB_PASSWORD: ${APP_DB_PASSWORD:?set in .env}
+      DB_NAME: company
+      AUDIT_LOG: /audit/legacy.log
+    volumes:
+      - ./services:/app
+      - audit:/audit
+    networks:
+      corp_lan: { ipv4_address: 10.10.0.20 }
+      db_tier: {}
+    depends_on: [db]
+
+  # =========================================================================
+  # Zero Trust side
+  # =========================================================================
   idp:
     <<: *py
-    command: gunicorn -w 2 -b 0.0.0.0:9000 idp.app:app
-    working_dir: /app
+    command: gunicorn -w 2 -b 0.0.0.0:9000 --chdir /app/idp app:app
     environment:
       JWT_PRIVATE_KEY: /keys/jwt_private.pem
       JWT_PUBLIC_KEY: /keys/jwt_public.pem
@@ -45,7 +98,6 @@ services:
       - audit:/audit
     networks: [ztna_core]
 
-  # ---------- Policy engine (OPA) ----------
   opa:
     image: openpolicyagent/opa:0.70.0
     command: ["run", "--server", "--addr", "0.0.0.0:8181", "/policy"]
@@ -53,11 +105,9 @@ services:
       - ./policy:/policy:ro
     networks: [ztna_core]
 
-  # ---------- Policy Decision Point ----------
   pdp:
     <<: *py
-    command: gunicorn -w 2 -b 0.0.0.0:9100 pdp.app:app
-    working_dir: /app
+    command: gunicorn -w 2 -b 0.0.0.0:9100 --chdir /app/pdp app:app
     environment:
       JWT_PUBLIC_KEY: /keys/jwt_public.pem
       OPA_URL: http://opa:8181/v1/data/ztna/authz/decision
@@ -69,11 +119,9 @@ services:
     networks: [ztna_core]
     depends_on: [opa]
 
-  # ---------- Protected app (dark: no published ports) ----------
-  ztna-api:
+  ztna-api:                          # "dark" app: no published ports
     <<: *py
-    command: gunicorn -w 2 -b 0.0.0.0:9200 ztna-api.app:app
-    working_dir: /app
+    command: gunicorn -w 2 -b 0.0.0.0:9200 --chdir /app/ztna-api app:app
     environment:
       DB_HOST: db
       DB_USER: app_ro
@@ -86,70 +134,71 @@ services:
     networks: [ztna_core, db_tier]
     depends_on: [db]
 
-  # ---------- Policy Enforcement Point (identity-aware proxy) ----------
-  pep:
+  pep:                               # identity-aware proxy: the only way in
     image: nginx:1.27-alpine
     ports:
-      - "8443:8443"       # the ONLY entry point exposed to the host
+      - "8443:8443"
     volumes:
       - ./pep/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./pki/server.crt:/etc/nginx/tls/server.crt:ro
       - ./pki/server.key:/etc/nginx/tls/server.key:ro
       - ./pki/device-ca.crt:/etc/nginx/tls/device-ca.crt:ro
-    networks: [ztna_edge, ztna_core]
-    depends_on: [pdp, ztna-api]
+    networks: [internet, ztna_core]
+    depends_on: [pdp, idp, ztna-api]
 
-  # ---------- Legacy app on the flat VPN LAN ----------
-  legacy-api:
-    <<: *py
-    command: gunicorn -w 2 -b 0.0.0.0:5000 legacy-api.app:app
-    working_dir: /app
-    environment:
-      DB_HOST: db
-      DB_USER: app_ro
-      DB_PASSWORD: ${APP_DB_PASSWORD:?set in .env}
-      DB_NAME: company
-      AUDIT_LOG: /audit/legacy.log
-    volumes:
-      - ./services:/app
-      - audit:/audit
-    networks: [corp_lan, db_tier]
-    depends_on: [db]
-
-  # ---------- SOC dashboard ----------
+  # =========================================================================
+  # Monitoring
+  # =========================================================================
   dashboard:
     <<: *py
-    command: gunicorn -w 2 -b 0.0.0.0:8080 dashboard.app:app
-    working_dir: /app
+    command: gunicorn -w 2 -b 0.0.0.0:8080 --chdir /app/dashboard app:app
     environment:
       AUDIT_DIR: /audit
     volumes:
       - ./services:/app
       - audit:/audit
-    networks: [ztna_edge]
+    networks: [internet]
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"        # local only; public access goes through Cloudflare
 
-  # ---------- Attacker / device-agent toolbox ----------
+  # Optional: Cloudflare Tunnel. Starts only with `--profile cloudflare`.
+  # Outbound-only connector: publishes the dashboard behind Cloudflare Access
+  # without opening any inbound port. See docs/cloudflare.md.
+  cloudflared:
+    image: cloudflare/cloudflared:2026.11.0
+    profiles: [cloudflare]
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}   # empty unless you use the profile
+    networks: [internet]
+    depends_on: [dashboard]
+    restart: unless-stopped
+
+  # =========================================================================
+  # Attacker / remote user. Starts on the internet; reaches the company LAN
+  # only by bringing up the WireGuard tunnel.
+  # =========================================================================
   attacker:
     build:
       context: .
       dockerfile: attacker/Dockerfile
+    cap_add: [NET_ADMIN]             # needed to create the wg0 interface
     environment:
       LAN_SUBNET: 10.10.0.0/24
       ALICE_TOTP: ${ALICE_TOTP:-}
       BOB_TOTP: ${BOB_TOTP:-}
     volumes:
+      - ./wireguard-config/peer_remote:/vpn:ro
       - ./pki/device.crt:/certs/device.crt:ro
       - ./pki/device.key:/certs/device.key:ro
       - ./pki/server-ca.crt:/certs/server-ca.crt:ro
       - ./results:/results
-    networks: [corp_lan, ztna_edge]  # can reach the LAN and the PEP, nothing else
-    depends_on: [legacy-api, pep]
+    networks: [internet]
+    depends_on: [wireguard, pep]
 
 networks:
+  internet:  {}
   corp_lan:  { ipam: { config: [{ subnet: 10.10.0.0/24 }] } }
-  ztna_edge: {}
   ztna_core: {}
   db_tier:   {}
 

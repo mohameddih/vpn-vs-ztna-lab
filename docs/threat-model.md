@@ -11,13 +11,16 @@
 1. Internet / client ↔ PEP (mTLS, TLS termination).
 2. PEP ↔ PDP/OPA (decision plane).
 3. App ↔ database (`db_tier`).
-4. Flat VPN LAN (`corp_lan`) — a single low-trust zone in the legacy model.
+4. Internet ↔ WireGuard gateway — the legacy perimeter, checked once per tunnel.
+5. Flat VPN LAN (`corp_lan`) — a single trust zone in the legacy model.
+6. Internet ↔ Cloudflare Access (optional) — managed ZTNA in front of the dashboard.
 
 ## Attacker
 
-A VPN client that has been compromised, or a stolen credential — i.e. an
-actor who is *already past the perimeter*. This is exactly the case the
-castle-and-moat model handles badly.
+Someone who has stolen a valid WireGuard client config (for example from an
+employee's laptop), or stolen credentials. Once the tunnel is up they are
+*already past the perimeter*, which is exactly the case the castle-and-moat
+model handles badly. `attack_legacy.sh` plays this attacker from the internet.
 
 ## STRIDE
 
@@ -60,6 +63,12 @@ claimed:
 - TOTP replay within the validity window is not mitigated (no nonce cache).
 - No rate limiting / lockout on the IdP.
 - Availability (DoS) of the PEP/PDP is out of scope.
+- WireGuard peer configs contain the peer's private key; in the lab they are
+  generated locally and git-ignored, but anyone with file access to the host can
+  read them (this is the "stolen config" the attack assumes).
+- With the Cloudflare profile, the dashboard trusts Cloudflare Access to have
+  authenticated the user; enabling **Protect with Access** on the tunnel route
+  makes `cloudflared` verify the Access token too (see `cloudflare.md`).
 
 These are deliberate simplifications so the architecture stays readable; each
 is a place a production design would do more.

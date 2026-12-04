@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import sys
+from urllib.parse import unquote
 
 import bcrypt
 import pyotp
@@ -46,9 +47,10 @@ def token():
     otp = body.get("otp", "")
     device_id = body.get("device_id", "")
     posture = body.get("posture", {})
-    # The PEP forwards the device's client-cert PEM so the token can be bound
-    # to it. In the lab the device agent sends it directly to the IdP.
-    client_cert = body.get("client_cert_pem", "")
+    # The PEP forwards the client certificate from the verified mTLS handshake
+    # ($ssl_client_escaped_cert). The IdP is only reachable through the PEP, so
+    # this header cannot be set by the client.
+    client_cert = unquote(request.headers.get("X-Device-Cert", ""))
 
     users = _load("users.yaml")
     devices = _load("devices.yaml")
@@ -76,13 +78,17 @@ def token():
 
     if not client_cert:
         return deny("missing device client certificate", code=400)
+    try:
+        thumb = device_thumbprint(client_cert)
+    except ValueError:
+        return deny("malformed device client certificate", code=400)
 
     tok = issue_token(
         user=user,
         role=u["role"],
         mfa=True,
         device_id=device_id,
-        cert_thumbprint=device_thumbprint(client_cert),
+        cert_thumbprint=thumb,
     )
     json_log(AUDIT, {"event": "token_issued", "user": user,
                      "role": u["role"], "device": device_id})

@@ -102,8 +102,8 @@ def _get_token(idp, user, password, device, posture=None, otp=None):
     posture = posture or {"disk_encrypted": True, "patched": True}
     r = idp.post("/token", json={
         "username": user, "password": password, "otp": otp or _otp(user),
-        "device_id": device, "client_cert_pem": _cert_pem(), "posture": posture,
-    })
+        "device_id": device, "posture": posture,
+    }, headers={"X-Device-Cert": quote(_cert_pem())})  # as the PEP forwards it
     return r
 
 
@@ -199,3 +199,15 @@ def test_client_written_thumbprint_header_is_ignored(clients):
         "X-Device-Patched": "true", "X-Device-Posture-Score": "90",
     })
     assert r.status_code == 403
+
+
+def test_idp_ignores_certificate_in_request_body(clients):
+    """The IdP binds the token only to the cert the PEP took from the mTLS
+    handshake. A certificate pasted into the JSON body must not be used."""
+    idp, _ = clients
+    r = idp.post("/token", json={
+        "username": "alice", "password": "alice-Lab-Pass!23", "otp": _otp("alice"),
+        "device_id": "dev-alice-laptop", "client_cert_pem": _cert_pem(),
+        "posture": {"disk_encrypted": True, "patched": True},
+    })  # no X-Device-Cert header -> no handshake cert
+    assert r.status_code == 400

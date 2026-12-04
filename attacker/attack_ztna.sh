@@ -23,13 +23,14 @@ if curl -s --max-time 4 "http://ztna-api:9200/api/records" >/dev/null 2>&1; then
   say "Reached ztna-api directly -> checking it still refuses without identity:"
   curl -s --max-time 4 "http://ztna-api:9200/api/records" | tee -a "$LOG"
 else
-  say "No route/port to ztna-api from the attacker network (micro-segmentation)."
+  say "ztna-api cannot be resolved or reached from the internet network:"
+  say "it publishes no port and lives only on ztna_core (micro-segmentation)."
 fi
 
 say ""
 say "--- [2] Hit the PEP with NO device certificate (mTLS required) ---"
 curl -s --max-time 6 -k "https://pep:8443/api/records" 2>&1 | head -3 | tee -a "$LOG"
-say "(expected: TLS handshake refused — no client certificate)"
+say "(expected: rejected by nginx — 'No required SSL certificate was sent')"
 
 say ""
 say "--- [3] Forge identity headers at the PEP (no token) ---"

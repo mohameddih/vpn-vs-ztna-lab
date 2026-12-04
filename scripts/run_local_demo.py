@@ -94,7 +94,8 @@ def main() -> int:
             return requests.post(f"{idp}/token", json={
                 "username": user, "password": pw,
                 "otp": pyotp.TOTP(users[user]["totp_secret"]).now(),
-                "device_id": dev, "client_cert_pem": cert_pem, "posture": posture}, timeout=5)
+                "device_id": dev, "posture": posture},
+                headers={"X-Device-Cert": quote(cert_pem)}, timeout=5)  # as the PEP forwards it
 
         def pep(token, bind=True, cert=None, managed="true", disk="true", patched="true", score="90"):
             # Simulates nginx: the cert comes from the mTLS handshake, URL-escaped.

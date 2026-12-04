@@ -1,10 +1,8 @@
 -- Database bootstrap for the lab.
 --
 -- Security points demonstrated here:
---   * The application connects as a least-privilege user (app_ro: SELECT only),
---     never as root. Root stays bound to localhost inside the container.
---   * A separate audited login records who read what, so the ZTNA side has a
---     database-level trail to compare against the flat VPN side.
+--   * The applications connect as a least-privilege user (app_ro: SELECT on one
+--     table), never as root. Root can only log in from inside the container.
 
 CREATE DATABASE IF NOT EXISTS company;
 USE company;
@@ -22,13 +20,6 @@ INSERT INTO records (customer, amount) VALUES
   ('Fabrikam Inc',       320.75),
   ('Adventure Works',   8800.00);
 
--- Least-privilege application account: read-only, scoped to this database,
--- and only from inside the docker network (the % host is the container subnet;
--- the DB port is NOT published to the host in docker-compose).
-CREATE USER IF NOT EXISTS 'app_ro'@'%' IDENTIFIED BY '${APP_DB_PASSWORD}';
-GRANT SELECT ON company.records TO 'app_ro'@'%';
-
--- Harden the default root: no remote root login.
-DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost','127.0.0.1','::1');
-
-FLUSH PRIVILEGES;
+-- The read-only application account (app_ro) is created by init-users.sh,
+-- because its password comes from .env and MySQL does not expand variables
+-- inside .sql files. Remote root login is disabled with MYSQL_ROOT_HOST=localhost.
